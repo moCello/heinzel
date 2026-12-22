@@ -50,9 +50,77 @@ fn a_run_that_writes_the_done_file_is_done() {
         bench.calls(),
         [
             "-p --output-format stream-json --verbose --name job --permission-mode auto \
---permission-prompts none -- go"
+--permission-prompts none"
         ]
     );
+    assert_eq!(bench.message(), "go");
+}
+
+/// A message larger than a command line can be reaches the agent whole, on
+/// a start and on a continue.
+#[test]
+fn a_message_larger_than_a_command_line_reaches_the_agent() {
+    let bench = Bench::new("large");
+    bench.agent(&claude_version(), &claude_stream(&[CLAUDE_SUCCESS]));
+    let file = bench.root.join("message");
+    let path = file.display().to_string();
+    let done = bench.done_file.display().to_string();
+    let first = format!("first {}", "x".repeat(2 << 20));
+    fs::write(&file, &first).unwrap();
+    bench.ok(&[
+        "start",
+        "job",
+        "--runtime",
+        "claude",
+        "--done-file",
+        &done,
+        "--message-file",
+        &path,
+    ]);
+    assert_eq!(state(&bench.ok(&["wait", "job"])), "question");
+    assert!(bench.message() == first, "the start cut the message");
+
+    let second = format!("second {}", "x".repeat(2 << 20));
+    fs::write(&file, &second).unwrap();
+    bench.ok(&["continue", "job", "--message-file", &path]);
+    assert_eq!(state(&bench.ok(&["wait", "job"])), "question");
+    assert!(bench.message() == second, "the continue cut the message");
+}
+
+/// A message heinzel cannot write for the agent fails the run. The caller
+/// and the state both say why, and the agent does not run.
+#[test]
+fn a_message_that_cannot_be_written_fails_the_run() {
+    let bench = Bench::new("unwritten");
+    bench.agent(&claude_version(), &claude_stream(&[CLAUDE_SUCCESS]));
+    let done = bench.done_file.display().to_string();
+    let output = bench
+        .command(&[
+            "start",
+            "job",
+            "--runtime",
+            "claude",
+            "--done-file",
+            &done,
+            "--message",
+            "go",
+        ])
+        .env("TMPDIR", bench.root.join("missing"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("cannot write the message"), "{stderr}");
+    let failed = bench.ok(&["status", "job"]);
+    assert_eq!(state(&failed), "failed");
+    assert!(
+        failed["reason"]
+            .as_str()
+            .unwrap()
+            .contains("cannot write the message"),
+        "{failed}"
+    );
+    assert!(bench.calls().is_empty(), "{:?}", bench.calls());
 }
 
 /// A run that finished its turn without the done file stopped to ask.
@@ -78,6 +146,40 @@ fn a_run_that_exits_nonzero_failed() {
         ended["reason"].as_str().unwrap().contains("exit status: 3"),
         "{ended}"
     );
+}
+
+/// A failure brings the end of what the agent wrote to stderr in that run,
+/// and nothing from a run before it.
+#[test]
+fn a_failed_run_brings_the_end_of_its_own_stderr() {
+    let bench = Bench::new("stderr");
+    let failing = |body: &str| {
+        let stream = claude_stream(&[]);
+        bench.agent(&claude_version(), &format!("{stream}\n{body}\nexit 1"));
+    };
+    let reason = || {
+        let ended = bench.ok(&["wait", "job"]);
+        assert_eq!(state(&ended), "failed", "{ended}");
+        ended["reason"].as_str().unwrap().to_string()
+    };
+    failing("echo 'the input is too large' >&2");
+    bench.start("job", "claude");
+    let first = reason();
+    assert!(
+        first.ends_with("exit status: 1; its stderr ends: the input is too large"),
+        "{first}"
+    );
+
+    failing("");
+    bench.ok(&["continue", "job", "--message", "again"]);
+    let quiet = reason();
+    assert!(quiet.ends_with("exit status: 1"), "{quiet}");
+
+    failing("head -c 100000 /dev/zero | tr '\\0' e >&2; echo 'the end' >&2");
+    bench.ok(&["continue", "job", "--message", "again"]);
+    let long = reason();
+    assert!(long.ends_with("eeethe end"), "{long}");
+    assert!(long.len() < 5000, "{}", long.len());
 }
 
 #[test]
@@ -211,13 +313,14 @@ fn a_stopped_session_can_be_continued_and_opened() {
     assert_eq!(resumed["run"], 2);
     let ended = bench.ok(&["wait", "job"]);
     assert_eq!((state(&ended), &ended["run"]), ("question", &json!(2)));
+    assert_eq!(bench.message(), "and now?");
     let opened = bench.ok(&["open", "job"]);
     assert_eq!((state(&opened), &opened["run"]), ("closed", &json!(3)));
     let calls = bench.calls();
     assert_eq!(
         calls[1],
         "-p --output-format stream-json --verbose --resume s-1 --permission-mode auto \
---permission-prompts none -- and now?"
+--permission-prompts none"
     );
     assert_eq!(calls[2], "--resume s-1");
 }
@@ -242,10 +345,11 @@ fn a_codex_continue_names_the_session_codex_chose() {
     assert!(calls[0].starts_with("exec --json -c "), "{}", calls[0]);
     assert!(
         calls[1].starts_with("exec resume --json -c ")
-            && calls[1].ends_with(&format!("-- {CODEX_ID} more")),
+            && calls[1].ends_with(&format!("-- {CODEX_ID} -")),
         "{}",
         calls[1]
     );
+    assert_eq!(bench.message(), "more");
 }
 
 #[test]

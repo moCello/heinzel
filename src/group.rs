@@ -34,15 +34,13 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use heinzel_runtime::Problems;
+use heinzel_runtime::{Problems, STDERR_TAIL};
 
 /// How long a turn's processes have after `SIGTERM`, before `SIGKILL`. A
 /// turn gets this grace at its deadline, and when its caller dies.
 pub const TERM_GRACE: Duration = Duration::from_secs(5);
 /// The longest heinzel waits for output before it looks at the agent again.
 const POLL: Duration = Duration::from_millis(100);
-/// How much of the end of the agent's stderr a turn keeps.
-const STDERR_TAIL: usize = 4096;
 
 /// The program that runs the guard. POSIX systems have it, so the guard
 /// needs no program of heinzel's.
@@ -94,7 +92,8 @@ enum Stop {
 
 impl Group {
     /// Start a guard in a new process group, then `command` in that group.
-    /// The command reads no stdin, and heinzel reads its stdout and stderr.
+    /// The command keeps the stdin its caller set, and heinzel reads its
+    /// stdout and stderr.
     ///
     /// Both start through [`Command::spawn`], which makes only
     /// async-signal-safe calls between fork and exec. That holds in a
@@ -125,7 +124,6 @@ impl Group {
             }
         };
         command
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(id);

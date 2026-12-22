@@ -7,6 +7,9 @@
 //! agent's own actions fail. The text of the last `agent_message` item is
 //! the agent's answer. A new session cannot take an id its caller chose.
 //!
+//! The prompt argument is `-`, which makes codex read the prompt from stdin.
+//! codex 0.169.0 refuses one above 1048576 characters.
+//!
 //! A failed turn carries only `{ message }` in the `--json` stream, so the
 //! stream cannot tell a usage limit from any other failure. The session file
 //! codex keeps under `$CODEX_HOME/sessions` can. Before codex fails a turn on
@@ -62,7 +65,7 @@ impl Runtime for Codex {
         if let Turn::Resume { session_id } = run.turn {
             args.push(session_id.to_string());
         }
-        args.push(run.message.to_string());
+        args.push("-".to_string());
         Ok(args)
     }
 
@@ -377,23 +380,22 @@ mod tests {
     };
 
     #[test]
-    fn a_resume_names_the_session_before_the_message() {
+    fn a_resume_names_the_session_before_the_prompt() {
         let profile = ["-c".to_string(), "x=1".to_string()];
         let run = |turn| {
             Codex.headless_args(&Headless {
                 turn,
                 profile: &profile,
                 model: None,
-                message: "-go",
             })
         };
         assert_eq!(
             run(FRESH).unwrap(),
-            ["exec", "--json", "-c", "x=1", "--", "-go"]
+            ["exec", "--json", "-c", "x=1", "--", "-"]
         );
         assert_eq!(
             run(Turn::Resume { session_id: ID }).unwrap(),
-            ["exec", "resume", "--json", "-c", "x=1", "--", ID, "-go"]
+            ["exec", "resume", "--json", "-c", "x=1", "--", ID, "-"]
         );
     }
 
@@ -409,7 +411,6 @@ mod tests {
                 },
                 profile: &[],
                 model: None,
-                message: "go",
             })
             .unwrap_err();
         assert!(error.contains(ID), "{error}");

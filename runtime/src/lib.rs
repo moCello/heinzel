@@ -1,9 +1,11 @@
 //! One adapter per agent CLI.
 //!
-//! An adapter builds the command line of a headless run and of an open. It
-//! reads the session id from the run's output, and it says how the run ended.
-//! It names the CLI version it was validated against. Everything else about a
-//! session is the same for every runtime, and lives outside this crate.
+//! An adapter builds the command line of a headless run and of an open. The
+//! command line of a headless run makes the CLI read its message from stdin,
+//! and [`message_stdin`] is that stdin. The adapter reads the session id from
+//! the run's output, and it says how the run ended. It names the CLI version
+//! it was validated against. Everything else about a session is the same for
+//! every runtime, and lives outside this crate.
 //!
 //! The heinzel binary and the heinzel library both run these adapters. The
 //! library does not export them: its callers run a whole turn, not a stage.
@@ -11,8 +13,9 @@
 mod claude;
 mod codex;
 
+use std::io::{Seek, Write};
 use std::path::Path;
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
 
 use serde::{Deserialize, Serialize};
 
@@ -82,7 +85,8 @@ pub enum Turn<'a> {
     Resume { session_id: &'a str },
 }
 
-/// Everything a headless run puts on the command line.
+/// Everything a headless run puts on the command line. The message is not
+/// part of it: see [`message_stdin`].
 #[derive(Debug, Clone, Copy)]
 pub struct Headless<'a> {
     pub turn: Turn<'a>,
@@ -90,7 +94,6 @@ pub struct Headless<'a> {
     /// the library gives. The run puts them on the command line as given.
     pub profile: &'a [String],
     pub model: Option<&'a str>,
-    pub message: &'a str,
 }
 
 /// How a headless run ended, as far as the runtime can tell.
@@ -112,8 +115,8 @@ pub trait Runtime: Sync {
     /// the boundary test of this CLI passed on.
     fn validated_version(&self) -> &'static str;
 
-    /// The arguments of a headless run. A run this CLI cannot do as asked is
-    /// an error.
+    /// The arguments of a headless run, which reads its message from stdin.
+    /// A run this CLI cannot do as asked is an error.
     fn headless_args(&self, run: &Headless<'_>) -> Result<Vec<String>, String>;
 
     /// The arguments of an interactive open of the session `session_id`.
@@ -172,6 +175,18 @@ impl Problems {
     }
 }
 
+/// How many bytes of the end of the agent's stderr a failed run reports.
+pub const STDERR_TAIL: usize = 4096;
+
+/// `reason`, followed by the end of the agent's stderr when it wrote any.
+pub fn with_stderr(reason: String, stderr: &str) -> String {
+    if stderr.is_empty() {
+        reason
+    } else {
+        format!("{reason}; its stderr ends: {stderr}")
+    }
+}
+
 /// Hand `watch` one line of a run's output: `bytes`, with or without its
 /// line end. Returns the session id when the line names one. What the line
 /// shows wrong goes to `problems`.
@@ -204,6 +219,24 @@ pub fn command(program: &Path, cwd: &Path) -> Command {
         command.env_remove(var);
     }
     command
+}
+
+/// The stdin of a headless run: `message`, whole, and then its end.
+///
+/// It is a temporary file that has no name, and only this user can read it.
+/// The system frees it when the last process that holds it ends. A command
+/// line has a size limit, and a file does not. A pipe would need a writer
+/// for as long as the agent reads. When that writer died, the agent would
+/// take the part it got for the whole message.
+pub fn message_stdin(message: &str) -> Result<Stdio, String> {
+    tempfile::tempfile()
+        .and_then(|mut file| {
+            file.write_all(message.as_bytes())?;
+            // The agent reads from the offset that this handle leaves.
+            file.rewind()?;
+            Ok(Stdio::from(file))
+        })
+        .map_err(|e| format!("cannot write the message to a temporary file: {e}"))
 }
 
 /// Why the installed CLI may not be the one the adapter was validated

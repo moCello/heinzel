@@ -15,14 +15,14 @@
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Child, Command, Stdio};
 use std::time::SystemTime;
 
-use heinzel_runtime::{self as runtime, Ended, Headless, Problems, Turn, Watch};
+use heinzel_runtime::{self as runtime, Ended, Headless, Problems, STDERR_TAIL, Turn, Watch};
 
 use crate::config::Config;
 use crate::state::{Snapshot, State};
@@ -156,13 +156,16 @@ struct Run {
     record: Record,
     run: u32,
     done_before: DoneMark,
+    /// How long the agent's stderr file was before this run.
+    stderr_start: u64,
 }
 
 impl Run {
     /// Spawn the agent and record the session as running.
     ///
-    /// An error before the spawn leaves the state as it was: no run
-    /// happened. A spawn that fails is a run that failed, and says so.
+    /// An error before heinzel writes the message for the agent leaves the
+    /// state as it was: no run happened. A failure to write the message, or
+    /// to spawn the agent, is a run that failed, and says so.
     fn start(home: &Home, lock: &WriterLock, message: &str) -> Result<Self, String> {
         let dir = lock.dir();
         let run = lock.next_run()?;
@@ -183,15 +186,18 @@ impl Run {
             turn,
             profile,
             model: record.model.as_deref(),
-            message,
         };
         let args = adapter.headless_args(&headless)?;
+        let stderr = append_to(&dir.agent_stderr())?;
+        let stderr_start = stderr
+            .metadata()
+            .map_err(|e| format!("cannot read {}: {e}", dir.agent_stderr().display()))?
+            .len();
         let mut command = runtime::command(&settings.program, &record.cwd);
         command
             .args(args)
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(append_to(&dir.agent_stderr())?)
+            .stderr(stderr)
             // The agent leads a process group, so a stop reaches what it
             // started too.
             .process_group(0);
@@ -213,14 +219,18 @@ impl Run {
             });
         }
         let watch = adapter.watch(&headless);
-        let spawned = command.spawn();
+        let spawned = runtime::message_stdin(message).and_then(|stdin| {
+            command
+                .stdin(stdin)
+                .spawn()
+                .map_err(|e| format!("cannot start {}: {e}", settings.program.display()))
+        });
         // The holder's own copy goes, so only the agent's side holds the
         // lock from here on.
         drop(agent_lock);
         let child = match spawned {
             Ok(child) => child,
-            Err(e) => {
-                let reason = format!("cannot start {}: {e}", settings.program.display());
+            Err(reason) => {
                 lock.write_state(&Snapshot::now(
                     run,
                     State::Failed {
@@ -241,6 +251,7 @@ impl Run {
             record,
             run,
             done_before,
+            stderr_start,
         };
         if let Err(e) = lock.write_state(&Snapshot::now(run.run, running, Vec::new())) {
             // An agent that no state names is one nobody could stop. The
@@ -298,6 +309,17 @@ impl Run {
         let ended = match self.child.wait() {
             Ok(exit) => self.watch.end(exit, self.record.session_id.as_deref()),
             Err(e) => Ended::Failed(format!("lost the agent process: {e}")),
+        };
+        let ended = match ended {
+            Ended::Failed(reason) => {
+                let stderr =
+                    stderr_tail(&dir.agent_stderr(), self.stderr_start).unwrap_or_else(|e| {
+                        problems.add(e);
+                        String::new()
+                    });
+                Ended::Failed(runtime::with_stderr(reason, &stderr))
+            }
+            ended => ended,
         };
         let state = settle(
             dir.stop_requested(self.run),
@@ -384,6 +406,23 @@ impl DoneMark {
         let now = Self::of(path);
         now.0.is_some() && now != *self
     }
+}
+
+/// The end of what the file at `path` holds after its first `start` bytes,
+/// trimmed: at most [`STDERR_TAIL`] bytes.
+fn stderr_tail(path: &Path, start: u64) -> Result<String, String> {
+    let read = || {
+        let mut file = File::open(path)?;
+        let limit = STDERR_TAIL as u64;
+        let tail = file.metadata()?.len().saturating_sub(limit);
+        file.seek(SeekFrom::Start(start.max(tail)))?;
+        let mut bytes = Vec::new();
+        // A process the agent left behind may still write to the file.
+        file.take(limit).read_to_end(&mut bytes)?;
+        Ok::<_, io::Error>(bytes)
+    };
+    let bytes = read().map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
 fn append_to(path: &Path) -> Result<File, String> {

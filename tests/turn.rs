@@ -1,7 +1,8 @@
 //! The library's turn, with a stub in place of the agent CLI.
 //!
 //! Each test writes a shell script as the agent. The script logs its
-//! arguments, then does what the test says. No test runs a real agent.
+//! arguments and its stdin, then does what the test says. No test runs a
+//! real agent.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -26,8 +27,8 @@ struct Stub {
 }
 
 impl Stub {
-    /// A stub whose body, after it logs its arguments, is `body` as `sh`.
-    /// `--version` prints `version` and nothing else.
+    /// A stub whose body, after it logs its arguments and its stdin, is
+    /// `body` as `sh`. `--version` prints `version` and nothing else.
     fn new(tag: &str, version: &str, body: &str) -> Self {
         let root = std::env::temp_dir().join(format!("heinzel-turn-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -39,8 +40,10 @@ impl Stub {
                 "#!/bin/sh\n\
                  if [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\n\
                  printf '%s\\n' \"$*\" >> '{calls}'\n\
+                 cat > '{message}'\n\
                  {body}\n",
                 calls = stub.calls_log().display(),
+                message = stub.message_log().display(),
             ),
         )
         .unwrap();
@@ -56,6 +59,10 @@ impl Stub {
         self.root.join("calls.log")
     }
 
+    fn message_log(&self) -> PathBuf {
+        self.root.join("message.log")
+    }
+
     fn work(&self) -> PathBuf {
         self.root.join("work")
     }
@@ -66,6 +73,11 @@ impl Stub {
             Ok(text) => text.lines().map(str::to_string).collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    /// The message the last call of the stub got on its stdin.
+    fn message(&self) -> String {
+        fs::read_to_string(self.message_log()).unwrap()
     }
 
     /// A claude turn in a new session on this stub, with a limit of ten
@@ -166,10 +178,9 @@ fn a_claude_turn_finishes_with_its_session_and_answer() {
     );
     assert_eq!(
         stub.calls(),
-        [
-            "-p --output-format stream-json --verbose --model sonnet --permission-mode dontAsk -- -go"
-        ]
+        ["-p --output-format stream-json --verbose --model sonnet --permission-mode dontAsk"]
     );
+    assert_eq!(stub.message(), "-go");
 }
 
 /// claude opens a new session under the id the caller chose, and a resume
@@ -236,8 +247,49 @@ fn a_codex_turn_finishes_with_the_last_agent_message() {
     );
     assert_eq!(
         stub.calls(),
-        [r#"exec --json -c sandbox_mode="read-only" -- go"#]
+        [r#"exec --json -c sandbox_mode="read-only" -- -"#]
     );
+    assert_eq!(stub.message(), "go");
+}
+
+/// A message larger than a command line can be reaches the agent whole, in
+/// a new session and in a resumed one. The agent fills its output pipes
+/// before it reads the message, and neither side blocks the other.
+#[test]
+fn a_large_message_and_early_output_do_not_block_each_other() {
+    let stub = Stub::new("large", &claude_version(), "");
+    fs::write(
+        stub.program(),
+        format!(
+            "#!/bin/sh\n\
+             head -c 1000000 /dev/zero | tr '\\0' e >&2\n\
+             printf '{{\"type\":\"pad\",\"pad\":\"'\n\
+             head -c 1000000 /dev/zero | tr '\\0' o\n\
+             echo '\"}}'\n\
+             cat > '{message}'\n\
+             {answer}\n",
+            message = stub.message_log().display(),
+            answer = prints(&[INIT, ANSWER]),
+        ),
+    )
+    .unwrap();
+    let mut turn = stub.claude();
+    for session in [
+        Session::New { id: None },
+        Session::Resume {
+            id: "s-1".to_string(),
+        },
+    ] {
+        turn.message = format!("{session:?} {}", "x".repeat(2 << 20));
+        turn.session = session;
+        let report = run(&turn);
+        assert!(
+            matches!(report.outcome, Outcome::Finished { .. }),
+            "{report:?}"
+        );
+        assert_eq!(report.problems, Vec::<String>::new());
+        assert!(stub.message() == turn.message, "the message was cut");
+    }
 }
 
 /// codex chooses its own session ids. A turn that names one is refused

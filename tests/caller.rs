@@ -6,7 +6,7 @@
 //! `ignore` or `default`: what the caller does with `SIGTERM` while it runs
 //! the turn. Otherwise it runs the tests.
 //!
-//! A caller of its own serves two kinds of test:
+//! A caller of its own serves three kinds of test:
 //!
 //! - A test that kills the caller: a turn stops when its caller dies.
 //! - A test whose stub ignores `SIGTERM` from its first instruction. A
@@ -16,6 +16,7 @@
 //!   `SIGTERM` starts a stub that ignores it too. The test process cannot
 //!   be that caller: its tests run in parallel, and it would itself ignore
 //!   `SIGTERM`.
+//! - A test that gives the caller an environment of its own.
 
 use std::env;
 use std::fs;
@@ -50,7 +51,7 @@ fn main() -> ExitCode {
         return caller(rest);
     }
     // Any other argument, such as a filter from `cargo test`, is ignored.
-    let tests: [(&str, fn()); 3] = [
+    let tests: [(&str, fn()); 4] = [
         (
             "a_turn_ends_when_its_caller_gets_sigkill",
             a_turn_ends_when_its_caller_gets_sigkill,
@@ -62,6 +63,10 @@ fn main() -> ExitCode {
         (
             "an_agent_that_ignores_sigterm_is_killed_with_its_processes",
             an_agent_that_ignores_sigterm_is_killed_with_its_processes,
+        ),
+        (
+            "a_message_that_cannot_be_written_is_an_error",
+            a_message_that_cannot_be_written_is_an_error,
         ),
     ];
     let mut failed = 0;
@@ -167,11 +172,12 @@ impl Stub {
         self.root.join("group")
     }
 
-    /// Start a caller of a turn on this stub, with the time limit `limit`
+    /// A caller of a turn on this stub, with the time limit `limit`
     /// and `SIGTERM` as `term` says. It leads a process group of its own,
     /// as a job in a terminal does.
-    fn start_caller(&self, limit: Duration, term: &str) -> Child {
-        Command::new(env::current_exe().unwrap())
+    fn caller(&self, limit: Duration, term: &str) -> Command {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
             .arg(CALLER)
             .arg(self.program())
             .arg(self.root.join("work"))
@@ -179,9 +185,8 @@ impl Stub {
             .arg(term)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .unwrap()
+            .process_group(0);
+        command
     }
 }
 
@@ -246,7 +251,10 @@ fn a_turn_ends_when_its_caller_dies(
     kill: impl FnOnce(&Child),
 ) {
     let stub = Stub::new(tag, trap);
-    let mut caller = stub.start_caller(Duration::from_secs(300), DEFAULT);
+    let mut caller = stub
+        .caller(Duration::from_secs(300), DEFAULT)
+        .spawn()
+        .unwrap();
     // The stub writes its group after its `trap`, so the trap is in place.
     let group = number_in(&stub.group_file());
     assert!(group_exists(group), "the turn's group {group} never ran");
@@ -291,8 +299,10 @@ fn a_turn_ends_when_its_callers_foreground_group_gets_sigint() {
 /// its child and writes its group, which takes it milliseconds.
 fn an_agent_that_ignores_sigterm_is_killed_with_its_processes() {
     let stub = Stub::new("ignores-term", "");
-    let caller = stub.start_caller(Duration::from_millis(200), IGNORE);
-    let output = caller.wait_with_output().unwrap();
+    let output = stub
+        .caller(Duration::from_millis(200), IGNORE)
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{}", output.status);
     let stdout = String::from_utf8(output.stdout).unwrap();
     let mut lines = stdout.lines();
@@ -312,4 +322,23 @@ fn an_agent_that_ignores_sigterm_is_killed_with_its_processes() {
     let group = number_in(&stub.group_file());
     let returned = Instant::now();
     group_ends_by(group, returned, returned + MARGIN);
+}
+
+/// A message heinzel cannot write to a temporary file is an error that says
+/// so, and the agent does not run.
+fn a_message_that_cannot_be_written_is_an_error() {
+    let stub = Stub::new("unwritten", "");
+    let output = stub
+        .caller(Duration::from_secs(10), DEFAULT)
+        .env("TMPDIR", stub.root.join("missing"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output.status);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let report = stdout.lines().nth(1).unwrap();
+    assert!(
+        report.starts_with("Err(") && report.contains("cannot write the message"),
+        "{report}"
+    );
+    assert!(!stub.group_file().exists(), "the agent ran");
 }

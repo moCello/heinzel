@@ -7,6 +7,9 @@
 //! the process exits, and the last `result` says how its last turn ended.
 //! Its `result` text is the agent's answer.
 //!
+//! With no prompt among its arguments, `claude -p` reads the prompt from
+//! stdin. claude 2.1.355 refuses one above 10 MB.
+//!
 //! A new session takes its name from `--name`, and its id from
 //! `--session-id` when the caller chose one.
 //!
@@ -64,7 +67,6 @@ impl Runtime for Claude {
             args.extend(["--model".to_string(), model.to_string()]);
         }
         args.extend(run.profile.iter().cloned());
-        args.extend(["--".to_string(), run.message.to_string()]);
         Ok(args)
     }
 
@@ -235,7 +237,6 @@ mod tests {
             },
             profile: &profile,
             model: None,
-            message: "go",
         });
         watch.line(line).unwrap()
     }
@@ -258,7 +259,6 @@ mod tests {
                     turn,
                     profile: &profile,
                     model: Some("opus"),
-                    message: "-go",
                 })
                 .unwrap()
         };
@@ -277,9 +277,7 @@ mod tests {
                 "--model",
                 "opus",
                 "--permission-mode",
-                "auto",
-                "--",
-                "-go"
+                "auto"
             ]
         );
         assert_eq!(

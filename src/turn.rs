@@ -58,7 +58,8 @@ pub struct Turn {
     /// signals to the group. The group does not hold a process that left
     /// it through `setsid` or `setpgid`.
     pub time_limit: Duration,
-    /// The message the agent gets.
+    /// The message the agent gets, on its stdin. heinzel sets no limit on
+    /// its size. The CLI may, and the turn then fails.
     pub message: String,
 }
 
@@ -91,10 +92,10 @@ pub enum Outcome {
 
 /// Run `turn` and wait for its end.
 ///
-/// An `Err` is a turn that did not start: heinzel refused it, or could not
-/// start the program. A turn that started ends in a [`Report`]. When heinzel
-/// loses track of a started agent, it stops the agent, and the report says
-/// the turn failed.
+/// An `Err` is a turn that did not start: heinzel refused it, could not
+/// write its message to a temporary file, or could not start the program. A
+/// turn that started ends in a [`Report`]. When heinzel loses track of a
+/// started agent, it stops the agent, and the report says the turn failed.
 pub fn run(turn: &Turn) -> Result<Report, String> {
     if turn.time_limit.is_zero() {
         return Err("a turn needs a time limit above zero".to_string());
@@ -112,13 +113,14 @@ pub fn run(turn: &Turn) -> Result<Report, String> {
         },
         profile: &turn.args,
         model: turn.model.as_deref(),
-        message: &turn.message,
     };
     let adapter = turn.runtime.name().adapter();
     let args = adapter.headless_args(&headless)?;
     let mut watch = adapter.watch(&headless);
     let mut command = runtime::command(&turn.program, &turn.cwd);
-    command.args(args);
+    command
+        .args(args)
+        .stdin(runtime::message_stdin(&turn.message)?);
     let started = Instant::now();
     let deadline = started.checked_add(turn.time_limit).ok_or_else(|| {
         format!(
@@ -165,7 +167,7 @@ pub fn run(turn: &Turn) -> Result<Report, String> {
     };
     let outcome = if ending.timed_out {
         Outcome::Failed {
-            reason: with_stderr(
+            reason: runtime::with_stderr(
                 format!(
                     "the turn ran past its time limit of {:?}, and heinzel stopped it",
                     turn.time_limit
@@ -184,7 +186,7 @@ pub fn run(turn: &Turn) -> Result<Report, String> {
             },
             Ended::Limited { resets_at } => Outcome::Limited { resets_at },
             Ended::Failed(reason) => Outcome::Failed {
-                reason: with_stderr(reason, &ending.stderr),
+                reason: runtime::with_stderr(reason, &ending.stderr),
             },
         }
     };
@@ -192,15 +194,6 @@ pub fn run(turn: &Turn) -> Result<Report, String> {
         outcome,
         problems: problems.into_list(),
     })
-}
-
-/// `reason`, followed by the end of the agent's stderr when it wrote any.
-fn with_stderr(reason: String, stderr: &str) -> String {
-    if stderr.is_empty() {
-        reason
-    } else {
-        format!("{reason}; its stderr ends: {stderr}")
-    }
 }
 
 /// Why the installed `program` may not be the CLI version heinzel was

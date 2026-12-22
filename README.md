@@ -27,6 +27,12 @@ knows keys, runtimes and processes, and nothing about the work.
 - `stop` ends a headless run: `SIGTERM` to the agent's process group, then
   `SIGKILL` after 10 seconds.
 
+The agent gets the message on its stdin, so heinzel sets no limit on its size.
+`--message` puts the message on heinzel's own command line, which the system
+limits. `--message-file` has no such limit. The CLIs have limits of their own:
+claude 2.1.355 refuses a message above 10 MB, and codex 0.169.0 one above
+1048576 characters. The run then fails, and `reason` holds what the CLI said.
+
 Each command prints the session as one JSON object: its record and its state.
 An `open` prints it on the last line, after the agent's own output.
 
@@ -48,7 +54,7 @@ another process after the agent ended gets no signal.
 | `open` | An interactive open is in progress. |
 | `done` | The agent wrote the done file during the run. |
 | `question` | The agent finished its turn without the done file. |
-| `failed` | The run failed. `reason` says why. |
+| `failed` | The run failed. `reason` says why, with the end of the agent's stderr. |
 | `limited` | The account hit a usage limit. `resets_at` is the reset, in Unix seconds, when the runtime said. |
 | `stopped` | A `stop` ended the run. |
 | `closed` | An open ended without the done file. |
@@ -123,7 +129,8 @@ names all of it:
   command line as given, and adds no permission of its own.
 - the time limit. It must be above zero. At the limit, heinzel sends
   `SIGTERM` to the turn's process group, and `SIGKILL` 5 seconds later.
-- the message.
+- the message. The agent gets it on its stdin, from a temporary file that has
+  no name.
 
 The report says that the turn finished, with the session id and the agent's
 final answer. Or it says that the turn hit a usage limit, with the reset when

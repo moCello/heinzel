@@ -2,8 +2,8 @@
 //! and a stub in place of the agent CLI.
 //!
 //! The stub is a shell script each test writes. It logs every call's
-//! arguments and environment, then does what the test says. No test runs a
-//! real agent.
+//! arguments, stdin and environment, then does what the test says. No test
+//! runs a real agent.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -26,6 +26,8 @@ pub struct Bench {
     calls: PathBuf,
     /// The environment of the last call of the stub.
     env_log: PathBuf,
+    /// The stdin of the last headless call of the stub.
+    message_log: PathBuf,
 }
 
 impl Bench {
@@ -39,6 +41,7 @@ impl Bench {
             codex_home: root.join("codex"),
             calls: root.join("calls.log"),
             env_log: root.join("env.log"),
+            message_log: root.join("message.log"),
             root,
         };
         for dir in [&bench.home, &bench.work, &bench.codex_home] {
@@ -58,9 +61,11 @@ impl Bench {
                  if [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\n\
                  printf '%s\\n' \"$*\" >> '{calls}'\n\
                  env > '{env}'\n\
+                 case \"$1\" in -p|exec) cat > '{message}';; esac\n\
                  {body}\n",
                 calls = self.calls.display(),
                 env = self.env_log.display(),
+                message = self.message_log.display(),
             ),
         )
         .unwrap();
@@ -144,6 +149,11 @@ impl Bench {
     /// The environment of the last call of the stub.
     pub fn agent_env(&self) -> String {
         fs::read_to_string(&self.env_log).unwrap()
+    }
+
+    /// The message the last headless call of the stub got on its stdin.
+    pub fn message(&self) -> String {
+        fs::read_to_string(&self.message_log).unwrap()
     }
 
     /// Wait until `path` exists.

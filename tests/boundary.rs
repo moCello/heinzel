@@ -29,6 +29,9 @@ use heinzel::{Outcome, Runtime, Session, Turn};
 use heinzel_runtime::{RuntimeName, installed_version};
 use serde_json::Value;
 
+/// A message whose answer holds `ok`.
+const REPLY_OK: &str = "Reply with the word ok. Do nothing else.";
+
 /// A scratch home and working directory for one live test.
 struct Live {
     root: PathBuf,
@@ -126,16 +129,23 @@ fn start_then_continue(runtime: &str, model: Option<&str>) {
     assert_eq!(first.get("problems"), None, "{first}");
     assert!(Path::new(&done).exists());
 
-    live.heinzel(&[
-        "continue",
-        "live",
-        "--message",
-        "Reply with the word ok. Do nothing else.",
-    ]);
+    live.heinzel(&["continue", "live", "--message", REPLY_OK]);
     let second = live.heinzel(&["wait", "live"]);
     assert_eq!(second["state"], "question", "{second}");
     assert_eq!(second["session_id"], first["session_id"], "{second}");
     assert_eq!(second.get("problems"), None, "{second}");
+}
+
+/// [`REPLY_OK`] after blank text, larger than the 1 MiB that macOS allows for
+/// a command line. codex takes at most 1048576 characters, so some of the
+/// blanks are no-break spaces, which take two bytes each.
+fn large_message() -> String {
+    let spaces = format!("{}\n", " ".repeat(3999)).repeat(257);
+    let no_break = format!("{}\n", "\u{a0}".repeat(99)).repeat(150);
+    let message = format!("Blank text follows. Ignore it.\n{spaces}{no_break}\n{REPLY_OK}");
+    assert!(message.len() > 1 << 20, "{}", message.len());
+    assert!(message.chars().count() <= 1 << 20);
+    message
 }
 
 /// A library turn in a new session finishes with an answer. A second turn
@@ -179,7 +189,8 @@ fn turn_then_resume(mut turn: Turn) {
     );
 }
 
-/// A turn on `runtime` in the work directory of `live`, with `args`.
+/// A turn on `runtime` in the work directory of `live`, with `args` and
+/// [`large_message`].
 fn turn_on(live: &Live, runtime: Runtime, program: &str, args: &[&str]) -> Turn {
     Turn {
         runtime,
@@ -189,7 +200,7 @@ fn turn_on(live: &Live, runtime: Runtime, program: &str, args: &[&str]) -> Turn 
         model: None,
         args: args.iter().map(|arg| arg.to_string()).collect(),
         time_limit: Duration::from_secs(300),
-        message: "Reply with the word ok. Do nothing else.".to_string(),
+        message: large_message(),
     }
 }
 
